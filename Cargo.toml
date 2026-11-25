@@ -25,7 +25,7 @@ memmap2 = "0.9.11"
 raw-window-handle = "0.6"
 reqwest = { version = "0.12", default-features = false, features = ["default-tls", "gzip", "json", "socks"] }
 rubato = "5.1.0"
-rodio = { version = "0.23.0", default-features = false, features = ["playback", "symphonia-aac", "symphonia-alac", "symphonia-flac", "symphonia-isomp4", "symphonia-mp3", "symphonia-pcm", "symphonia-wav"] }
+rodio = { version = "0.23.0", default-features = false, features = ["playback", "symphonia-aac", "symphonia-alac", "symphonia-flac", "symphonia-isomp4", "symphonia-mp3", "symphonia-ogg", "symphonia-pcm", "symphonia-vorbis", "symphonia-wav"] }
 rquickjs = "0.15.0"
 roxmltree = "0.21.1"
 serde = { version = "1.0.229", features = ["derive"] }
@@ -53,7 +53,7 @@ lofty = "0.25.5"
 ogg = "0.9.2"
 md-5 = "0.10"
 unicode-normalization = "0.1.26"
-symphonia = { version = "0.5.5", default-features = false, features = ["mkv", "ogg", "aac"] }
+symphonia = { version = "0.5.5", default-features = false, features = ["mkv", "aac", "isomp4", "mp3", "flac", "ogg", "vorbis", "wav", "pcm", "alac"] }
 mpeg2ts-reader = "0.18.2"
 rusty-opus = "1.0.2"
 # Downloads converted to MP3 (mp3.rs): a pure-Rust encoder.

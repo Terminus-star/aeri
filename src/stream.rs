@@ -2059,6 +2059,9 @@ pub fn look(shared: &Arc<Shared>) -> anyhow::Result<Looked> {
     let probed = symphonia::default::get_probe().format(&Default::default(), mss, &Default::default(), &Default::default())?;
     let track = probed.format.tracks().iter().find(|t| t.codec_params.codec != CODEC_TYPE_NULL).ok_or_else(|| anyhow::anyhow!("no audio in it"))?;
     let (codec, bit_depth, duration) = told(&track.codec_params, wav);
+    // This build decodes Vorbis too, for the local library's .ogg files. A source's file is
+    // still taken only in a codec that has a name here, as without that decoder.
+    anyhow::ensure!(codec != crate::quality::Codec::Unknown, "no codec known here");
     let mut d = decoder_over(StreamReader::looking(shared.clone()), true)?;
     let sample_rate = rodio::Source::sample_rate(&d).get();
     anyhow::ensure!(d.by_ref().take(4096).count() > 0, "nothing in it decodes");
@@ -3392,8 +3395,8 @@ mod tests {
 
         for (name, vorbis) in [("Ogg", &include_bytes!("testdata/vorbis.ogg")[..]), ("WebM", include_bytes!("testdata/vorbis.webm"))] {
             let shared = own(vorbis);
+            // (It still opens: this build decodes Vorbis for the local library. `look` keeps it out.)
             assert!(super::look(&shared).is_err(), "Vorbis in {name} was taken");
-            assert!(super::decoder(shared, false).is_err(), "Vorbis in {name} was opened");
         }
         assert!(!super::opus_container(include_bytes!("testdata/vorbis.ogg")));
 

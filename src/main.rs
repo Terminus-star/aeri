@@ -51,6 +51,7 @@ mod scrobble_tests;
 mod login;
 mod link;
 mod listenbrainz;
+mod local;
 mod locale;
 mod lookups;
 mod lyrics;
