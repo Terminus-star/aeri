@@ -1939,6 +1939,11 @@ impl Backend {
                     ytm::forget_search(api, &token).await?;
                     Resp::SearchForgotten
                 }
+                // An album of the local library is its page as any album's (see `local::collection`).
+                Req::Album { id, load } if crate::local::is_album(&id) => match crate::local::collection(&id) {
+                    Some(c) => Resp::Collection { load, c, more: false },
+                    None => anyhow::bail!("this album isn't in your music folder any more"),
+                },
                 Req::Album { id, load } => Resp::Collection { load, c: ytm::album(api, &id).await?, more: false },
                 Req::Playlist { id, load, stream: false } => {
                     let c = load_new_playlist(&self.new_playlists, &id, std::time::Duration::from_millis(500), || ytm::playlist(api, &id, me, None)).await?;
@@ -2215,7 +2220,10 @@ impl Backend {
                     Resp::Link { link, to, found }
                 }
                 Req::PlayCollection { target } => {
-                    let (title, tracks) = self.tracks_of(&target, me).await?;
+                    let (title, tracks) = match &target {
+                        Target::Album(id) if crate::local::is_album(id) => crate::local::collection(id).map(|c| (c.title, c.tracks)).ok_or_else(|| anyhow::anyhow!("this album isn't in your music folder any more"))?,
+                        _ => self.tracks_of(&target, me).await?,
+                    };
                     Resp::PlayQueue { target, title, tracks }
                 }
                 Req::Delete { track: t } => {

@@ -29,6 +29,7 @@ mod integrations;
 mod jam;
 mod karaoke;
 mod lists;
+mod local;
 mod lyric_prefs;
 mod lyrics_ask;
 mod mini;
@@ -136,12 +137,15 @@ pub enum LibTab {
     Uploads,
     /// Songs saved on this computer: played from their files, so offline and signed out too.
     Downloads,
+    /// The music in the watched music folder (`crate::local`): albums and songs, played from
+    /// their files, so offline and signed out too.
+    Local,
 }
 
 impl LibTab {
-    pub(super) const ALL: [Self; 9] = [
+    pub(super) const ALL: [Self; 10] = [
         Self::Playlists, Self::Saved, Self::Songs, Self::Albums, Self::Artists,
-        Self::Podcasts, Self::History, Self::Uploads, Self::Downloads,
+        Self::Podcasts, Self::History, Self::Uploads, Self::Downloads, Self::Local,
     ];
 
     pub(super) fn label(self) -> &'static str {
@@ -155,6 +159,7 @@ impl LibTab {
             Self::History => crate::tr!("nav-history"),
             Self::Uploads => crate::tr!("nav-uploads"),
             Self::Downloads => crate::tr!("settings-downloads"),
+            Self::Local => crate::tr!("nav-local"),
         }
     }
 }
@@ -173,7 +178,7 @@ pub use mini::{init_pill, set_hwnd as set_mini_hwnd};
 
 /// Settings › General › Window › Open on: the pages the app can start on, as saved and
 /// as listed.
-pub(super) const START_PAGES: [(&str, Page); 11] = [
+pub(super) const START_PAGES: [(&str, Page); 12] = [
     ("home", Page::Home),
     ("explore", Page::Explore),
     ("library", Page::Library(LibTab::Playlists)),
@@ -185,6 +190,7 @@ pub(super) const START_PAGES: [(&str, Page); 11] = [
     ("history", Page::Library(LibTab::History)),
     ("uploads", Page::Library(LibTab::Uploads)),
     ("downloads", Page::Library(LibTab::Downloads)),
+    ("local", Page::Library(LibTab::Local)),
 ];
 
 fn start_page_label(page: &Page) -> String {
@@ -210,7 +216,7 @@ fn start_choice(saved: &str) -> Page {
 fn start_page(choice: &Page, logged_in: bool, podcasts: bool) -> Page {
     match choice {
         Page::Library(LibTab::Podcasts) if !podcasts => Page::Home,
-        Page::Library(t) if !logged_in && *t != LibTab::Downloads => Page::Home,
+        Page::Library(t) if !logged_in && !matches!(t, LibTab::Downloads | LibTab::Local) => Page::Home,
         p => p.clone(),
     }
 }
@@ -772,6 +778,8 @@ pub struct App {
     offline_playlist_scope: Option<(String, String)>,
     offline_playlist: Option<String>,
     offline_play_pending: Option<offline_playlists::PendingPlay>,
+    /// Library › Local: the albums and songs of the music folder, and how they're listed.
+    local: local::State,
     /// Albums, playlists and selections downloading now.
     download_runs: Vec<crate::backend::DownloadRun>,
     /// Page snapshots reused by every frame; rebuilt only when their source data changes.
@@ -1514,6 +1522,8 @@ impl App {
         crate::downloads::set_per_artist(get("download_folder_per_artist").is_some_and(|v| v == "1"));
         crate::downloads::set_cleanup(get("kept_cleanup").is_some_and(|v| v == "1"));
         crate::sources::set_downloads(get("sources_downloads").is_some_and(|v| v == "1"));
+        // The music folder: what was found last time is listed at once, and it's looked through again.
+        crate::local::init(backend.data_dir(), &get("music_dir").unwrap_or_default());
         crate::lastfm::init(backend.data_dir());
         let logged_in = backend.is_logged_in();
         saved::reset(logged_in);
@@ -1665,6 +1675,7 @@ impl App {
             offline_playlist_scope,
             offline_playlist: None,
             offline_play_pending: None,
+            local: Default::default(),
             download_runs: Vec::new(),
             download_progress_snapshot: Arc::new(Vec::new()),
             kept_downloaded_snapshot: Arc::new(Vec::new()),
@@ -2056,6 +2067,7 @@ impl App {
             Ok("history") => app.go(Page::Library(LibTab::History)),
             Ok("listen-again") => app.go(Page::ListenAgain(None)),
             Ok("downloads") => app.go(Page::Library(LibTab::Downloads)),
+            Ok("local") => app.go(Page::Library(LibTab::Local)),
             Ok("settings") => app.go(Page::Settings),
             Ok("transfer") => app.go(Page::Transfer),
             Ok("jam") => app.go(Page::Jam),
@@ -2317,6 +2329,8 @@ impl App {
                 None
             }
             Page::Artist(id) => Some(Req::Artist(id.clone())),
+            // The music folder is on this computer: nothing to ask for.
+            Page::Library(LibTab::Local) => None,
             Page::Library(LibTab::History) if self.logged_in => Some(Req::History),
             // Going back to it keeps the pages loaded so far (see `reload_listen_again`).
             Page::ListenAgain(params) if self.logged_in && !self.listen_again_loaded(params) => Some(self.listen_again_req(params.clone())),
@@ -2356,7 +2370,7 @@ impl App {
             Page::Library(LibTab::Uploads) => self.uploads.is_some(),
             Page::Library(LibTab::Songs) => self.opened(LIKED_MUSIC).is_some(),
             Page::Library(LibTab::Saved) => self.opened(LIBRARY_SONGS).is_some(),
-            Page::Library(LibTab::Downloads) => true,
+            Page::Library(LibTab::Downloads | LibTab::Local) => true,
             Page::Library(_) => self.library.is_some(),
             _ => false,
         };
@@ -3710,6 +3724,8 @@ impl App {
         storage.set_string("download_dir", crate::downloads::saved_folder());
         storage.set_string("download_default", crate::downloads::default_name().to_owned());
         storage.set_string(move_downloads::ASKED_KEY, b(self.move_downloads.answered()));
+        let music = crate::local::folder();
+        storage.set_string("music_dir", if music == crate::local::default_folder() { String::new() } else { music.display().to_string() });
         storage.set_string("download_folder_per_list", b(crate::downloads::per_list()));
         storage.set_string("download_folder_per_artist", b(crate::downloads::per_artist()));
         storage.set_string("download_lyrics", crate::downloads::file_lyrics().key().to_owned());

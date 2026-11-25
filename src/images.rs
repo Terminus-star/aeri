@@ -62,6 +62,10 @@ async fn fetch(http: &reqwest::Client, uri: &str, max: usize) -> Result<(Vec<u8>
 
 /// A downloaded song's cover, read from its file: this and the song's id.
 pub const FILE_COVER: &str = "song-cover://";
+/// A picture on this computer, by `file://` address: a local song's cover (see `local`).
+fn file_path(uri: &str) -> Option<std::path::PathBuf> {
+    url::Url::parse(uri).ok().filter(|u| u.scheme() == "file").and_then(|u| u.to_file_path().ok())
+}
 
 pub struct HttpImages {
     backend: Backend,
@@ -137,7 +141,7 @@ impl BytesLoader for HttpImages {
     }
 
     fn load(&self, _ctx: &egui::Context, uri: &str) -> BytesLoadResult {
-        if !is_http(uri) && !uri.starts_with(FILE_COVER) {
+        if !is_http(uri) && !uri.starts_with(FILE_COVER) && file_path(uri).is_none() {
             return Err(LoadError::NotSupported);
         }
         let mut cache = self.cache.lock().unwrap();
@@ -166,6 +170,17 @@ impl BytesLoader for HttpImages {
                 let entry = match tokio::task::spawn_blocking(move || crate::downloads::cover(&id)).await {
                     Ok(Some(bytes)) => Entry::Ready(Arc::from(bytes), None),
                     _ => Entry::Failed("no cover in the file".into(), Instant::now()),
+                };
+                store(&cache, &uri, entry);
+                backend.wake();
+                return;
+            }
+            // A picture on this computer is read from where it is, and not copied to the cache.
+            if let Some(path) = file_path(&uri) {
+                let entry = match tokio::task::spawn_blocking(move || std::fs::read(&path)).await {
+                    Ok(Ok(bytes)) => Entry::Ready(Arc::from(bytes), None),
+                    Ok(Err(e)) => Entry::Failed(e.to_string(), Instant::now()),
+                    Err(e) => Entry::Failed(e.to_string(), Instant::now()),
                 };
                 store(&cache, &uri, entry);
                 backend.wake();
@@ -283,9 +298,9 @@ impl TextureLoader for Textures {
     }
 
     fn load(&self, ctx: &egui::Context, uri: &str, options: TextureOptions, size_hint: SizeHint) -> TextureLoadResult {
-        // Also the bundled icon and theme pictures: egui's own loader would keep each one decoded, as
-        // well as its texture, until the app closes.
-        if !is_http(uri) && !uri.starts_with(FILE_COVER) && !uri.starts_with("bytes://app-icon/") && !uri.starts_with("bytes://theme/") {
+        // Also the bundled icon and theme pictures and local files: egui's own loader would keep each one
+        // decoded, as well as its texture, until the app closes.
+        if !is_http(uri) && !uri.starts_with(FILE_COVER) && file_path(uri).is_none() && !uri.starts_with("bytes://app-icon/") && !uri.starts_with("bytes://theme/") {
             return Err(LoadError::NotSupported);
         }
         {
@@ -634,5 +649,21 @@ mod fetch_tests {
         let http = reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).build().unwrap();
         assert!(super::fetch(&http, &format!("{base}/moved"), 1000).await.is_err());
         assert_eq!(*asked.lock().unwrap(), ["/moved"]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_file_address_is_a_picture_on_this_computer_and_the_rest_is_not() {
+        let path = std::path::Path::new("/home/me/Music covers/a b.jpg");
+        let uri = url::Url::from_file_path(path).unwrap().to_string();
+        assert_eq!(file_path(&uri).as_deref(), Some(path), "spaces and other characters survive the address");
+        assert_eq!(file_path("https://lh3.googleusercontent.com/x"), None);
+        assert_eq!(file_path("bytes://theme-cover/x"), None);
+        assert_eq!(file_path("not an address"), None);
+        assert!(is_http("https://i.ytimg.com/vi/x/hq720.jpg") && !is_http(&uri));
     }
 }

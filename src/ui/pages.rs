@@ -506,6 +506,8 @@ fn sort_options(page: &Page) -> Vec<(Sort, &'static str)> {
         Page::Library(LibTab::History) => (crate::tr!("ui-recently-played"), true),
         Page::Library(LibTab::Uploads) => (crate::tr!("ui-recently-added"), true),
         Page::Library(LibTab::Downloads) => (crate::tr!("ui-newest-first"), true),
+        // The songs list is in album order, which a title or duration sort can leave.
+        Page::Library(LibTab::Local) => (crate::tr!("ui-album"), false),
         Page::Library(LibTab::Playlists | LibTab::Albums | LibTab::Artists | LibTab::Podcasts) => return vec![(Sort::Default, crate::tr!("ui-recent")), (Sort::Title, "A–Z"), (Sort::TitleDesc, "Z–A")],
         _ => return Vec::new(),
     };
@@ -586,6 +588,7 @@ fn selectable<'a>(app: &'a App, page: &Page) -> Option<(&'a [Track], bool)> {
         Page::Library(LibTab::History) => app.history.as_ref().map(|h| (h.tracks.as_slice(), false)),
         Page::Library(LibTab::Uploads) => app.uploads.as_deref().map(|u| (u, false)),
         Page::Library(LibTab::Downloads) => app.downloads.as_deref().map(|d| (d, false)),
+        Page::Library(LibTab::Local) => Some((app.local.songs.as_slice(), false)),
         _ => None,
     }
 }
@@ -649,7 +652,7 @@ fn selection_bar(app: &mut App, ctx: &egui::Context, page: &Page, area: Rect) {
                             if button(ui, crate::tr!("ui-add-queue"), icon::LIST_MUSIC, false).clicked() {
                                 acts.extend(picked.iter().cloned().map(Action::Enqueue));
                             }
-                            if !matches!(page, Page::Library(LibTab::Downloads)) && button(ui, crate::tr!("settings-download"), icon::DOWNLOAD, false).clicked() {
+                            if !matches!(page, Page::Library(LibTab::Downloads | LibTab::Local)) && button(ui, crate::tr!("settings-download"), icon::DOWNLOAD, false).clicked() {
                                 acts.push(Action::DownloadMany(None, String::new(), Some(picked.clone())));
                             }
                         }
@@ -2323,8 +2326,8 @@ fn library(app: &mut App, ui: &mut Ui, tab: LibTab, now: f64) {
         }
     });
     ui.add_space(12.0);
-    // Downloads are on this computer; the rest is the account's.
-    if !app.logged_in && tab != LibTab::Downloads {
+    // Downloads and the local music are on this computer; the rest is the account's.
+    if !app.logged_in && !matches!(tab, LibTab::Downloads | LibTab::Local) {
         sign_in_prompt(app, ui);
         return;
     }
@@ -2455,6 +2458,64 @@ fn library(app: &mut App, ui: &mut Ui, tab: LibTab, now: f64) {
             }
             list(ui, &rows, &app.liked, songs, true, plain, ListCtx { sel: &mut app.selection, find: &app.find, drag: &mut app.row_drag, movable: false, page: &app.page, own: false, album: None }, &mut app.actions);
         }
+        // The music folder: its albums as cards (which open the album's page), or all its songs as a list.
+        LibTab::Local => {
+            app.local.refresh();
+            let status = crate::local::status();
+            if status.scanning {
+                // The count moves on its own: asked for again soon.
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(400));
+            }
+            let (albums, songs) = (app.local.cards.len(), app.local.songs.len());
+            ui.horizontal(|ui| {
+                for (view, label) in [(super::local::View::Albums, crate::tr!("nav-albums")), (super::local::View::Songs, crate::tr!("nav-songs"))] {
+                    if chip(ui, label, app.local.view == view).clicked() {
+                        app.local.view = view;
+                    }
+                }
+                ui.add_space(8.0);
+                if songs > 0 {
+                    if pill(ui, crate::tr!("ui-play"), Some(icon::PLAY), true).clicked() {
+                        app.actions.push(play_all(&app.find, &app.page, &app.local.songs));
+                    }
+                    if pill(ui, crate::tr!("ui-shuffle"), Some(icon::SHUFFLE), false).clicked() {
+                        app.actions.push(Action::Shuffle(app.local.songs.clone()));
+                    }
+                }
+                if pill(ui, crate::tr!("nav-local-rescan"), None, false).clicked() {
+                    crate::local::scan();
+                }
+                if pill(ui, crate::tr!("nav-open-folder"), Some(icon::FOLDER_OPEN), false).clicked() {
+                    crate::local::open_folder();
+                }
+                if songs > 0 && app.local.view == super::local::View::Songs {
+                    select_pill(ui, &mut app.selection, &app.page);
+                    find_box_right(ui, &mut app.find, &mut app.selection, &app.page, &app.local.songs);
+                }
+            });
+            let note = super::local::note(status, albums, songs);
+            if !note.is_empty() {
+                ui.add_space(6.0);
+                ui.label(RichText::new(note).font(theme::regular(13.0)).color(theme::text_dim()));
+            }
+            ui.add_space(12.0);
+            if songs == 0 {
+                if !status.scanning {
+                    ui.add_space(20.0);
+                    ui.label(RichText::new(crate::tr!("nav-local-empty", folder = crate::local::folder().display().to_string())).color(theme::text_dim()));
+                }
+                return;
+            }
+            match app.local.view {
+                super::local::View::Albums => {
+                    let order: Vec<usize> = (0..albums).collect();
+                    grid(ui, &app.local.cards, &order, None, &mut app.actions);
+                }
+                super::local::View::Songs => {
+                    list(ui, &rows, &app.liked, &app.local.songs, true, plain, ListCtx { sel: &mut app.selection, find: &app.find, drag: &mut app.row_drag, movable: false, page: &app.page, own: false, album: None }, &mut app.actions);
+                }
+            }
+        }
         // Liked Music, and the songs saved to the library: kept like any playlist.
         LibTab::Songs | LibTab::Saved => {
             let id = if tab == LibTab::Songs { super::LIKED_MUSIC } else { super::LIBRARY_SONGS };
@@ -2499,7 +2560,7 @@ fn library(app: &mut App, ui: &mut Ui, tab: LibTab, now: f64) {
                 LibTab::Albums => &lib.albums,
                 LibTab::Artists => &lib.artists,
                 LibTab::Podcasts => &lib.podcasts,
-                LibTab::Songs | LibTab::Saved | LibTab::History | LibTab::Uploads | LibTab::Downloads => unreachable!(),
+                LibTab::Songs | LibTab::Saved | LibTab::History | LibTab::Uploads | LibTab::Downloads | LibTab::Local => unreachable!(),
             };
             let page = &app.page;
             ui.horizontal(|ui| {
@@ -3029,6 +3090,7 @@ fn settings_tab(app: &mut App, ui: &mut Ui, tab: SettingsTab) {
             settings_song_info(app, ui);
             settings_sharing(app, ui);
             settings_home(app, ui);
+            super::local::settings(ui);
         }
         SettingsTab::Downloads => {
             settings_downloads(app, ui);

@@ -32,7 +32,7 @@ use symphonia::core::io::{MediaSourceStream, MediaSourceStreamOptions};
 use symphonia::core::meta::{MetadataOptions, MetadataRevision, StandardTagKey, StandardVisualKey, Visual};
 use symphonia::core::probe::Hint;
 
-use crate::model::{Link, Thumb, Track};
+use crate::model::{Card, Link, Target, Thumb, Track};
 
 /// The id of a local song starts with this; a YouTube video id never does.
 pub const TRACK_PREFIX: &str = "local:";
@@ -126,8 +126,6 @@ struct State {
     file: PathBuf,
     covers: PathBuf,
     folder: PathBuf,
-    /// Folders left out of the scan (the downloads folder: those songs are listed there).
-    skip: Vec<PathBuf>,
     cache: HashMap<String, Entry>,
     snapshot: Arc<Snapshot>,
 }
@@ -137,7 +135,6 @@ static STATE: LazyLock<RwLock<State>> = LazyLock::new(|| {
         file: PathBuf::new(),
         covers: PathBuf::new(),
         folder: default_folder(),
-        skip: Vec::new(),
         cache: HashMap::new(),
         snapshot: Arc::new(Snapshot::default()),
     })
@@ -181,11 +178,6 @@ pub fn is_album(id: &str) -> bool {
     id.starts_with(ALBUM_PREFIX)
 }
 
-/// A local song's file, if it's still listed and there.
-pub fn path(id: &str) -> Option<PathBuf> {
-    snapshot().tracks.get(id).map(|t| t.path.clone()).filter(|p| p.is_file())
-}
-
 /// A local song as a buffer the audio engine plays (see `Shared::from_file`): disk work, so
 /// off the async workers.
 pub fn open(id: &str) -> anyhow::Result<Arc<crate::stream::Shared>> {
@@ -210,8 +202,9 @@ pub fn folder() -> PathBuf {
 }
 
 /// Read the saved library, list what it has, and scan the folder on a thread of its own.
-/// `folder` is the setting ("" for the system's Music folder); `skip`, folders to leave out.
-pub fn init(data_dir: &Path, folder: &str, skip: Vec<PathBuf>) {
+/// `folder` is the setting ("" for the system's Music folder). The downloads folder is left
+/// out of every scan: those songs are listed in Library › Downloads.
+pub fn init(data_dir: &Path, folder: &str) {
     let file = data_dir.join("local-library.json");
     let cache = match std::fs::read(&file) {
         Ok(bytes) => serde_json::from_slice::<Cache>(&bytes)
@@ -229,12 +222,27 @@ pub fn init(data_dir: &Path, folder: &str, skip: Vec<PathBuf>) {
         st.file = file;
         st.covers = data_dir.join("local-covers");
         st.folder = if folder.is_empty() { default_folder() } else { PathBuf::from(folder) };
-        st.skip = skip;
         st.snapshot = Arc::new(build(&st.cache_in_folder(&cache)));
         st.cache = cache;
     }
     LOOKS.fetch_add(1, Ordering::Relaxed);
     scan();
+}
+
+/// Ask for the folder to watch (the system picker, on its own thread), and scan it.
+pub fn pick_folder(ctx: &egui::Context) {
+    let ctx = ctx.clone();
+    std::thread::spawn(move || {
+        if let Some(dir) = rfd::FileDialog::new().set_title("Music folder").set_directory(folder()).pick_folder() {
+            set_folder(&dir.to_string_lossy());
+            ctx.request_repaint();
+        }
+    });
+}
+
+/// Show the watched folder in the file manager.
+pub fn open_folder() {
+    crate::downloads::open_dir(&folder());
 }
 
 /// Watch another folder ("" for the system's Music folder), and scan it.
@@ -280,12 +288,13 @@ pub fn scan() {
 const BATCH: usize = 100;
 
 fn run_scan() {
-    let (root, skip, covers, cache) = {
+    let (root, covers, cache) = {
         let st = STATE.read().unwrap();
-        (st.folder.clone(), st.skip.clone(), st.covers.clone(), st.cache.clone())
+        (st.folder.clone(), st.covers.clone(), st.cache.clone())
     };
     let started = std::time::Instant::now();
-    let files = audio_files(&root, &skip);
+    // The downloads folder as it is now (Settings can change it): those songs are Library › Downloads.
+    let files = audio_files(&root, &[crate::downloads::folder()]);
     TOTAL.store(files.len(), Ordering::Relaxed);
     SEEN.store(0, Ordering::Relaxed);
     let mut now: HashMap<String, Entry> = HashMap::with_capacity(files.len());
@@ -657,17 +666,75 @@ fn natural(name: &str) -> Vec<(u8, String, u64)> {
 pub fn to_track(t: &LocalTrack, album: Option<&Album>) -> Track {
     let artists = if t.tags.artist.is_empty() { album.map(|a| a.artist.clone()).filter(|a| !a.is_empty()).into_iter().collect() } else { vec![t.tags.artist.clone()] };
     let album_link = album.map(|a| Link { name: a.title.clone(), id: Some(a.id.clone()) });
-    let cover = album.and_then(|a| a.cover.as_ref()).and_then(|p| url::Url::from_file_path(p).ok());
     Track {
         id: t.id.clone(),
         title: t.title.clone(),
         artists: artists.into_iter().map(|name| Link { name, id: None }).collect(),
         album: album_link,
         duration: (t.tags.duration_ms > 0).then_some((t.tags.duration_ms / 1000) as u32),
-        thumbs: cover.map(|u| Thumb { url: u.to_string(), width: 0, height: 0 }).into_iter().collect(),
+        thumbs: cover_thumbs(album),
         track_nr: t.tags.track_no,
         ..Track::default()
     }
+}
+
+/// An album's cover as the app's thumbnails: a `file://` address, which the image loader reads
+/// from disk (`images.rs`). Its size isn't known without opening it: 0 means "any", and squares.
+fn cover_thumbs(album: Option<&Album>) -> Vec<Thumb> {
+    let url = album.and_then(|a| a.cover.as_ref()).filter(|p| p.is_file()).and_then(|p| url::Url::from_file_path(p).ok());
+    url.map(|u| Thumb { url: u.to_string(), width: 0, height: 0 }).into_iter().collect()
+}
+
+/// "Artist • 2020", whichever parts there are.
+fn byline(album: &Album) -> String {
+    [(!album.artist.is_empty()).then(|| album.artist.clone()), album.year.map(|y| y.to_string())].into_iter().flatten().collect::<Vec<_>>().join(" • ")
+}
+
+/// The albums as cards, for Library › Local: they open the album page, as any album's card.
+pub fn cards(snapshot: &Snapshot) -> Vec<Card> {
+    snapshot
+        .albums
+        .iter()
+        .map(|a| Card { title: a.title.clone(), subtitle: byline(a), thumbs: cover_thumbs(Some(a)), target: Target::Album(a.id.clone()), round: false, links: Vec::new(), album: None })
+        .collect()
+}
+
+/// Every song, album by album in their order, for Library › Local › Songs.
+pub fn songs(snapshot: &Snapshot) -> Vec<Track> {
+    snapshot.albums.iter().flat_map(|a| a.tracks.iter().filter_map(|id| snapshot.tracks.get(id)).map(|t| to_track(t, Some(a)))).collect()
+}
+
+/// An album as the page of an album: what a YouTube Music album's page is made of, so the page,
+/// its Play and Shuffle and the queue it starts need nothing of their own. `None` when the
+/// library has no such album (it was moved or deleted since).
+pub fn collection_of(snapshot: &Snapshot, id: &str) -> Option<crate::backend::Collection> {
+    let a = snapshot.album(id)?;
+    let tracks: Vec<Track> = a.tracks.iter().filter_map(|t| snapshot.tracks.get(t)).map(|t| to_track(t, Some(a))).collect();
+    let artists = if a.artist.is_empty() { Vec::new() } else { vec![Link { name: a.artist.clone(), id: None }] };
+    Some(crate::backend::Collection {
+        id: a.id.clone(),
+        is_album: true,
+        save_id: None,
+        // a local album has no YouTube mix for its Radio button
+        mix: None,
+        title: a.title.clone(),
+        subtitle: [Some(crate::tr!("ui-album").to_owned()), Some(byline(a)).filter(|b| !b.is_empty())].into_iter().flatten().collect::<Vec<_>>().join(" • "),
+        artists,
+        description: None,
+        thumbs: cover_thumbs(Some(a)),
+        count: Some(tracks.len() as u64),
+        set_ids: Vec::new(),
+        tracks,
+        album_credit_videos: Vec::new(),
+        owned: false,
+        sorts: Vec::new(),
+        suggestions_token: None,
+    })
+}
+
+/// The album with this id as a page (see `collection_of`).
+pub fn collection(id: &str) -> Option<crate::backend::Collection> {
+    collection_of(&snapshot(), id)
 }
 
 #[cfg(test)]
@@ -790,6 +857,34 @@ mod tests {
         assert_eq!(track.album.as_ref().map(|a| a.name.as_str()), Some("Album"));
         assert!(track.album.as_ref().and_then(|a| a.id.as_deref()).is_some_and(is_album), "its album opens as a local album");
         assert!(!track.has_video() && track.stands_for.is_none());
+    }
+
+    #[test]
+    fn albums_become_cards_songs_become_a_list_and_an_album_becomes_a_page() {
+        let files = vec![
+            file("/m/x/01.mp3", Tags { year: Some(2020), duration_ms: 60_000, ..tags("One", "Artist", "Album", "Artist", Some(1)) }),
+            file("/m/x/02.mp3", Tags { duration_ms: 120_000, ..tags("Two", "Artist", "Album", "Artist", Some(2)) }),
+            file("/m/y/a.mp3", tags("Solo", "Other", "", "", None)),
+        ];
+        let s = build(&files);
+        let cards = cards(&s);
+        assert_eq!(cards.len(), 2);
+        let album = cards.iter().find(|c| c.title == "Album").unwrap();
+        assert_eq!(album.subtitle, "Artist • 2020");
+        let Target::Album(id) = &album.target else { panic!("an album's card opens the album") };
+        assert!(is_album(id) && !album.round);
+        // Album by album, in their order.
+        let titles: Vec<String> = songs(&s).into_iter().map(|t| t.title).collect();
+        assert_eq!(titles, ["One", "Two", "Solo"]);
+        // The page: what a YouTube Music album's page is made of.
+        let page = collection_of(&s, id).unwrap();
+        assert!(page.is_album && !page.owned && page.save_id.is_none() && page.set_ids.is_empty());
+        assert_eq!((page.title.as_str(), page.subtitle.as_str()), ("Album", "Album • Artist • 2020"));
+        assert_eq!(page.count, Some(2));
+        assert_eq!(page.tracks.iter().map(|t| t.title.as_str()).collect::<Vec<_>>(), ["One", "Two"]);
+        assert!(page.tracks.iter().all(|t| is_track(&t.id) && t.album.as_ref().and_then(|a| a.id.as_deref()) == Some(id.as_str())));
+        assert_eq!(page.artists.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["Artist"]);
+        assert!(collection_of(&s, "local-album:nope").is_none(), "an album that went is not a page");
     }
 
     #[test]
@@ -1007,7 +1102,7 @@ mod tests {
         std::fs::write(music.join("Album/broken.mp3"), b"nope").unwrap();
         let data = root.join("data");
         std::fs::create_dir_all(&data).unwrap();
-        init(&data, music.to_str().unwrap(), vec![]);
+        init(&data, music.to_str().unwrap());
         while status().scanning {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
@@ -1023,7 +1118,7 @@ mod tests {
             let mut st = STATE.write().unwrap();
             st.snapshot = Arc::new(Snapshot::default());
         }
-        init(&data, music.to_str().unwrap(), vec![]);
+        init(&data, music.to_str().unwrap());
         assert_eq!(snapshot().albums.len(), 1, "listed at once, from the saved library");
         while status().scanning {
             std::thread::sleep(std::time::Duration::from_millis(20));
