@@ -1905,6 +1905,11 @@ impl Backend {
 
     /// `epoch`: the sign-in and channel `req` was asked as, taken when it was sent.
     async fn handle(&self, req: Req, epoch: u64) -> Option<Resp> {
+        // A request that names a song of the local library, which YouTube has never heard of.
+        if let Some(answer) = local_answer(&req) {
+            return answer;
+        }
+        let req = without_local(req);
         let api = &*self.api;
         // Personalised pages ask as the account when signed in, like music.youtube.com.
         let me = self.is_logged_in();
@@ -3488,6 +3493,10 @@ impl Backend {
     }
 
     fn spawn_report_play(&self, id: String, generation: u64) {
+        // A local song isn't on YouTube: there's no play to report.
+        if crate::local::is_track(&id) {
+            return;
+        }
         let this = self.clone();
         self.rt.spawn(async move {
             // The player request needs the current signatureTimestamp, or YouTube
@@ -3670,6 +3679,11 @@ impl Backend {
     /// The saved download, the song at one of the user's own sources, the copy kept on
     /// disk, or a stream URL to download from (`places`).
     async fn find_stream(&self, video_id: &str, ask: Option<Ask>, cancel: ytdlp::Cancel<'_>) -> anyhow::Result<Found> {
+        // A song of the local library plays from its file, and is looked for nowhere else.
+        if crate::local::is_track(video_id) {
+            let id = video_id.to_owned();
+            return Ok(Found::Saved(tokio::task::spawn_blocking(move || crate::local::open(&id)).await??));
+        }
         // (A source whose file of it stopped, or wasn't it, lately is passed over in `open_from_sources`.)
         let ask = ask.filter(|_| crate::sources::enabled());
         for place in places(ask.is_some(), self.audio_cache.load(Ordering::Relaxed) > 0) {
@@ -4915,6 +4929,44 @@ impl Backend {
 /// `YTM_REPORT_PLAYS` is set.
 pub(crate) fn reports_plays() -> bool {
     std::env::var_os("YTM_BACKGROUND").is_none() || std::env::var_os("YTM_REPORT_PLAYS").is_some()
+}
+
+/// What a request that names a song of the local library gets instead of going to YouTube,
+/// which has no such song. `Some(None)`: nothing (a background request, or one with nothing
+/// to show). `Some(Some(resp))`: that answer, a toast for what the listener asked for.
+/// `None`: the request is as good as any.
+fn local_answer(req: &Req) -> Option<Option<Resp>> {
+    use crate::local::is_track as local;
+    let toast = || Some(Some(Resp::Error(crate::tr!("backend-local-song").to_owned())));
+    match req {
+        // What the page waits for: no rating.
+        Req::SongRating { video_id, round } if local(video_id) => Some(Some(Resp::SongRating { video_id: video_id.clone(), round: *round, rating: None })),
+        Req::Like { video_id, .. } | Req::Dislike { video_id, .. } | Req::RemoveRating { video_id, .. } if local(video_id) => toast(),
+        Req::UnlikeBoth { song, video } if local(song) || local(video) => toast(),
+        Req::LikeMany { video_ids, .. } if video_ids.iter().any(|v| local(v)) => toast(),
+        Req::Download { track, .. } if local(&track.id) => toast(),
+        Req::AddToPlaylist { tracks, .. } if tracks.iter().any(|t| local(&t.id)) => toast(),
+        Req::CreatePlaylist { video_ids, .. } if video_ids.iter().any(|v| local(v)) => toast(),
+        // An album or song of the local library isn't one to save to the account.
+        Req::SaveToLibrary { target: Target::Album(id), .. } if crate::local::is_album(id) => toast(),
+        Req::SaveToLibrary { target: Target::Song(t), .. } if local(&t.id) => toast(),
+        // "Start radio" is the listener's; the smart one at a queue's end is quiet.
+        Req::Radio { seed, smart: false, .. } if local(seed) => toast(),
+        Req::Radio { seed, smart: true, .. } if local(seed) => Some(None),
+        Req::Segments { video_id, .. } | Req::Comments { video_id, .. } | Req::VideoStream { video_id, .. } | Req::SongAlbum(video_id) if local(video_id) => Some(None),
+        Req::MusicVideo(t) | Req::Canvas(t) if local(&t.id) => Some(None),
+        _ => None,
+    }
+}
+
+/// A request for many songs, without the local ones (YouTube has no download of them).
+fn without_local(req: Req) -> Req {
+    match req {
+        Req::DownloadMany { target, title, tracks: Some(tracks), confirmed, kept } if tracks.iter().any(|t| crate::local::is_track(&t.id)) => {
+            Req::DownloadMany { target, title, tracks: Some(tracks.into_iter().filter(|t| !crate::local::is_track(&t.id)).collect()), confirmed, kept }
+        }
+        other => other,
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -10171,5 +10223,71 @@ mod own_source_tests {
         lookups.play(Some("w"), 1);
         assert!(file.cancelled());
     }
+}
 
+/// What a request about a song of the local library gets (see `local_answer`).
+#[cfg(test)]
+mod local_song_tests {
+    use super::*;
+
+    const LOCAL: &str = "local:0123456789abcdef";
+    const WEB: &str = "dQw4w9WgXcQ";
+
+    fn track(id: &str) -> Track {
+        Track { id: id.into(), title: "t".into(), ..Track::default() }
+    }
+
+    #[test]
+    fn a_rating_lookup_is_answered_with_no_rating_so_the_page_stops_waiting() {
+        let answer = local_answer(&Req::SongRating { video_id: LOCAL.into(), round: 7 });
+        assert!(matches!(answer, Some(Some(Resp::SongRating { round: 7, rating: None, .. }))));
+    }
+
+    #[test]
+    fn what_the_listener_asks_of_youtube_is_said_not_done() {
+        let said = |req: Req| matches!(local_answer(&req), Some(Some(Resp::Error(_))));
+        assert!(said(Req::Like { video_id: LOCAL.into(), like: true }));
+        assert!(said(Req::Dislike { video_id: LOCAL.into(), skip_generation: None }));
+        assert!(said(Req::RemoveRating { video_id: LOCAL.into(), was_disliked: false }));
+        assert!(said(Req::LikeMany { video_ids: vec![WEB.into(), LOCAL.into()], like: true, versions: UnlikeVersions::default() }));
+        assert!(said(Req::Download { track: track(LOCAL), for_video: None }));
+        assert!(said(Req::AddToPlaylist { playlist_id: "PL".into(), tracks: vec![track(WEB), track(LOCAL)], duplicates: ytm::Duplicates::Ask, done: false }));
+        assert!(said(Req::CreatePlaylist { title: "x".into(), video_ids: vec![LOCAL.into()] }));
+        assert!(said(Req::Radio { seed: LOCAL.into(), song_of: None, smart: false, mix: None, ask: 0 }));
+        assert!(said(Req::SaveToLibrary { target: Target::Song(track(LOCAL)), save: true }));
+        assert!(said(Req::SaveToLibrary { target: Target::Album("local-album:0123".into()), save: true }));
+        assert!(local_answer(&Req::SaveToLibrary { target: Target::Album("MPREb_x".into()), save: true }).is_none(), "a YouTube album saves as before");
+    }
+
+    #[test]
+    fn background_requests_for_a_local_song_are_dropped_quietly() {
+        let dropped = |req: Req| matches!(local_answer(&req), Some(None));
+        assert!(dropped(Req::Radio { seed: LOCAL.into(), song_of: None, smart: true, mix: None, ask: 0 }));
+        assert!(dropped(Req::Segments { video_id: LOCAL.into() }));
+        assert!(dropped(Req::Comments { video_id: LOCAL.into() }));
+        assert!(dropped(Req::MusicVideo(track(LOCAL))));
+        assert!(dropped(Req::Canvas(track(LOCAL))));
+        assert!(dropped(Req::SongAlbum(LOCAL.into())));
+    }
+
+    #[test]
+    fn requests_about_youtube_songs_and_playback_itself_are_left_alone() {
+        let alone = |req: Req| local_answer(&req).is_none();
+        assert!(alone(Req::Like { video_id: WEB.into(), like: true }));
+        assert!(alone(Req::SongRating { video_id: WEB.into(), round: 1 }));
+        assert!(alone(Req::Radio { seed: WEB.into(), song_of: None, smart: false, mix: None, ask: 0 }));
+        assert!(alone(Req::AddToPlaylist { playlist_id: "PL".into(), tracks: vec![track(WEB)], duplicates: ytm::Duplicates::Ask, done: false }));
+        // Playing, lining up and prefetching a local song are the point: they go through.
+        assert!(alone(Req::Play { video_id: LOCAL.into(), generation: 1, at: std::time::Duration::ZERO, report: true, song_of: None, song: None, ask: None }));
+        assert!(alone(Req::Prefetch { video_id: LOCAL.into(), song_of: None, ask: None, restored: None }));
+        assert!(alone(Req::StageNext { video_id: LOCAL.into(), after: 1, generation: 2, song_of: None, fallback_duration_ms: 0, ask: None }));
+        assert!(alone(Req::Lyrics { track: track(LOCAL), edit: 0 }), "lyrics are looked up by title and artist too");
+    }
+
+    #[test]
+    fn a_download_of_many_leaves_the_local_songs_out() {
+        let req = Req::DownloadMany { target: None, title: "x".into(), tracks: Some(vec![track(WEB), track(LOCAL), track("abcdefghijk")]), confirmed: true, kept: None };
+        let Req::DownloadMany { tracks: Some(kept), .. } = without_local(req) else { panic!("still a download of many") };
+        assert_eq!(kept.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), [WEB, "abcdefghijk"]);
+    }
 }

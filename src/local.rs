@@ -186,6 +186,19 @@ pub fn path(id: &str) -> Option<PathBuf> {
     snapshot().tracks.get(id).map(|t| t.path.clone()).filter(|p| p.is_file())
 }
 
+/// A local song as a buffer the audio engine plays (see `Shared::from_file`): disk work, so
+/// off the async workers.
+pub fn open(id: &str) -> anyhow::Result<Arc<crate::stream::Shared>> {
+    let (path, duration_ms) = {
+        let snapshot = snapshot();
+        let track = snapshot.tracks.get(id).ok_or_else(|| anyhow::anyhow!("the local library has no song {id}"))?;
+        (track.path.clone(), track.tags.duration_ms)
+    };
+    let shared = crate::stream::Shared::from_file(&path, duration_ms).map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
+    log::info!("{id}: playing the local file {}", path.display());
+    Ok(shared)
+}
+
 /// The system's Music folder.
 pub fn default_folder() -> PathBuf {
     directories::UserDirs::new().and_then(|u| u.audio_dir().map(Path::to_path_buf).or_else(|| Some(u.home_dir().join("Music")))).unwrap_or_else(|| PathBuf::from("."))
@@ -945,6 +958,38 @@ mod tests {
     }
 
     #[test]
+    fn a_local_wav_plays_from_its_mapped_file_and_seeks() {
+        use rodio::Source;
+        let dir = scratch("play-wav");
+        let path = dir.join("tone.wav");
+        std::fs::write(&path, wav(2000, "Tone", "Test")).unwrap();
+        let shared = crate::stream::Shared::from_file(&path, 2000).unwrap();
+        assert!(shared.is_complete(), "all of it is there to read: nothing to wait for");
+        assert_eq!(shared.total, std::fs::metadata(&path).unwrap().len());
+        let mut d = crate::stream::decoder(shared, false).unwrap();
+        assert_eq!((d.channels().get(), d.sample_rate().get()), (1, 8000));
+        assert_eq!(d.total_duration(), Some(std::time::Duration::from_secs(2)));
+        assert_eq!(d.by_ref().count(), 16_000, "two seconds of mono at 8 kHz");
+        // From the middle: a seek, then the second half is left.
+        let mut d = crate::stream::decoder(crate::stream::Shared::from_file(&path, 2000).unwrap(), true).unwrap();
+        d.try_seek(std::time::Duration::from_secs(1)).unwrap();
+        let left = d.by_ref().count();
+        assert!((7_990..=8_010).contains(&left), "{left} samples left after a seek to 1 s");
+    }
+
+    #[test]
+    fn a_local_mp3_opens_a_decoder_and_a_missing_song_is_an_error() {
+        let dir = scratch("play-mp3");
+        let path = dir.join("a.mp3");
+        std::fs::write(&path, mp3("T", "A", "B", "1")).unwrap();
+        let shared = crate::stream::Shared::from_file(&path, 0).unwrap();
+        assert_eq!(shared.local.as_deref(), Some("mp3"));
+        crate::stream::decoder(shared, false).unwrap_or_else(|e| panic!("no decoder for the MP3: {e:#}"));
+        assert!(open("local:ffffffffffffffff").is_err(), "a song the library doesn't have can't be opened");
+        assert!(crate::stream::Shared::from_file(&dir.join("gone.mp3"), 0).is_err());
+    }
+
+    #[test]
     fn a_file_that_is_not_audio_is_an_error_not_a_song() {
         let dir = scratch("junk");
         let path = dir.join("x.mp3");
@@ -982,6 +1027,48 @@ mod tests {
         assert_eq!(snapshot().albums.len(), 1, "listed at once, from the saved library");
         while status().scanning {
             std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    /// Play (decode, with no sound card) real files: the first seconds of one of each kind and of the
+    /// biggest, and a seek into the middle of the biggest. Read-only; nothing is sent anywhere:
+    /// `cargo test --release local::tests::the_real_files_decode -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn the_real_files_decode() {
+        use rodio::Source;
+        let folder = std::env::var("YTM_LOCAL_TEST_DIR").map(PathBuf::from).unwrap_or_else(|_| default_folder());
+        let files = audio_files(&folder, &[folder.join("ytm-rs")]);
+        let mut chosen: Vec<&(PathBuf, u64, u64)> = Vec::new();
+        let mut kinds = HashSet::new();
+        for f in &files {
+            if kinds.insert(f.0.extension().map(|e| e.to_string_lossy().to_lowercase())) {
+                chosen.push(f);
+            }
+        }
+        if let Some(big) = files.iter().max_by_key(|f| f.1) {
+            chosen.push(big);
+        }
+        for (path, size, _) in chosen {
+            let t0 = std::time::Instant::now();
+            let tags = read_tags(path, &scratch("real-covers")).unwrap();
+            let shared = crate::stream::Shared::from_file(path, tags.duration_ms).unwrap();
+            let mut d = crate::stream::decoder(shared, false).unwrap_or_else(|e| panic!("{}: {e:#}", path.display()));
+            let (ch, rate) = (d.channels().get() as usize, d.sample_rate().get() as usize);
+            let opened = t0.elapsed();
+            let want = ch * rate * 5;
+            let got = d.by_ref().take(want).count();
+            println!("{:>5.1} MB {:>5} open {:>4}ms, {got}/{want} samples of 5 s in {:>4}ms ({ch} ch, {rate} Hz, total {:?})", *size as f64 / 1e6, tags.codec, opened.as_millis(), (t0.elapsed() - opened).as_millis(), d.total_duration().map(|t| t.as_secs()));
+            assert_eq!(got, want, "{}: it ended inside the first 5 s", path.display());
+            // The middle of it.
+            let mut d = crate::stream::decoder(crate::stream::Shared::from_file(path, tags.duration_ms).unwrap(), true).unwrap();
+            let middle = std::time::Duration::from_millis(tags.duration_ms / 2);
+            let t1 = std::time::Instant::now();
+            d.try_seek(middle).unwrap_or_else(|e| panic!("{}: seek to {middle:?}: {e}", path.display()));
+            let seek = t1.elapsed();
+            let after = d.by_ref().take(rate * ch).count();
+            println!("        seek to {:>5}s took {:>4}ms, then {after} samples", middle.as_secs(), seek.as_millis());
+            assert_eq!(after, rate * ch);
         }
     }
 

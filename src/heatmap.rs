@@ -65,6 +65,10 @@ pub struct WatchInfo {
 /// `video_id`'s replay graph and like count. Asked signed out, as a visitor to
 /// youtube.com, so looking it up leaves no trace on the account.
 pub async fn fetch(http: &reqwest::Client, video_id: &str) -> anyhow::Result<WatchInfo> {
+    // A song of the local library isn't on YouTube: its id isn't sent there.
+    if crate::local::is_track(video_id) {
+        return Ok(WatchInfo::default());
+    }
     let en = crate::locale::ENGLISH;
     let body = json!({
         "context": {"client": {"clientName": "WEB", "clientVersion": VERSION, "hl": en.hl, "gl": en.gl}},
@@ -176,6 +180,13 @@ fn falling_fit(y: &[f32]) -> Vec<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_local_song_is_not_asked_about() {
+        // Everything through a closed port: any request at all would fail.
+        let http = reqwest::Client::builder().proxy(reqwest::Proxy::all("http://127.0.0.1:9").unwrap()).build().unwrap();
+        assert_eq!(fetch(&http, "local:0123456789abcdef").await.unwrap(), WatchInfo::default());
+    }
 
     /// Mr. Brightside's song version (`m2zUrruKjDQ`, 3:43) as YouTube gave it in December
     /// 2026, rounded: the slope of people leaving, the first chorus a small bump on it.

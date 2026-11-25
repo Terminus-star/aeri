@@ -303,6 +303,9 @@ pub struct Shared {
     gives_way: std::sync::atomic::AtomicBool,
     /// Which of the user's sources its file is from (`set_from`).
     from: std::sync::OnceLock<u64>,
+    /// A song of the local library (`from_file`): its file's extension, which the decoder
+    /// goes by when it probes what the file is.
+    pub local: Option<Arc<str>>,
     /// HLS, and a source's DASH: each segment's start (s). Its blocks are the segments.
     pub segments: Option<Arc<[f64]>>,
     /// Live HLS: unbounded stream of segments arriving in order.
@@ -412,6 +415,7 @@ impl Shared {
             visionos_file: std::sync::atomic::AtomicBool::new(false),
             gives_way: std::sync::atomic::AtomicBool::new(false),
             from: std::sync::OnceLock::new(),
+            local: None,
             segments,
             live,
             fragments,
@@ -530,6 +534,36 @@ impl Shared {
         }
         shared.done.send_replace(true);
         shared
+    }
+
+    /// A song of the local library, from its file on disk. The file is memory-mapped, not
+    /// read: the system loads its pages as playback reaches them, so an hours-long recording
+    /// on a slow drive starts at once and holds no memory until it's heard. Any format the
+    /// decoders know (`decoder` probes it by content).
+    pub fn from_file(path: &std::path::Path, duration_ms: u64) -> std::io::Result<Arc<Self>> {
+        let file = std::fs::File::open(path)?;
+        // SAFETY: read-only. The file is the listener's own music and isn't changed while it
+        // plays; as with any mapped file, one cut short underneath would fault the reader.
+        let map = unsafe { memmap2::Mmap::map(&file)? };
+        let total = map.len() as u64;
+        let data = Bytes::from_owner(map);
+        let mut shared = Self::new(total, duration_ms, None, false, false);
+        let n = shared.inner.lock().unwrap().blocks.len();
+        let blocks: Vec<Option<Bytes>> = (0..n).map(|i| Some(data.slice(block_start(i) as usize..block_start(i + 1).min(total) as usize))).collect();
+        {
+            let mut inner = shared.inner.lock().unwrap();
+            inner.blocks = blocks;
+            inner.windowed = false;
+            inner.ever = vec![true; n];
+            inner.fetched = n;
+        }
+        // Nobody else has it yet.
+        if let Some(own) = Arc::get_mut(&mut shared) {
+            let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+            own.local = Some(ext.into());
+        }
+        shared.done.send_replace(true);
+        Ok(shared)
     }
 
     /// The whole file, once every block has arrived (a download nobody's reading).
@@ -1937,6 +1971,20 @@ fn decoder_over(mut reader: StreamReader, seekable: bool) -> anyhow::Result<Trac
         return Ok(TrackDecoder::Hls(Box::new(crate::hls::HlsSource::new(reader, starts, duration_ms)?)));
     }
     let size = shared.total;
+    // A local file: whatever it is (MP3, AAC, FLAC, Vorbis, WAV, ALAC), found by looking at
+    // it, with the extension to help. It's all there and seekable.
+    if let Some(ext) = shared.local.clone() {
+        let mut builder = rodio::Decoder::builder().with_data(reader).with_byte_len(size).with_seekable(true);
+        if !ext.is_empty() {
+            builder = builder.with_hint(&ext);
+        }
+        // An MP3 has no index to seek by: an exact seek into a long recording reads every frame up
+        // to the spot, so it goes to the nearest frame.
+        if &*ext == "mp3" {
+            builder = builder.with_coarse_seek(true);
+        }
+        return Ok(TrackDecoder::Aac(Mp4Trim::new(builder.build()?, None)));
+    }
     if shared.opus {
         let duration_ms = shared.length_ms();
         return Ok(TrackDecoder::Opus(Box::new(crate::opus::OpusSource::new(reader, size, duration_ms)?)));
