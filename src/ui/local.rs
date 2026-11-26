@@ -101,7 +101,7 @@ mod tests {
         let calls = std::cell::Cell::new(0);
         let songs = |n: usize| {
             let files: Vec<_> = (0..n).map(|i| (std::path::PathBuf::from(format!("/m/a/{i}.mp3")), Tags { title: format!("t{i}"), album: "A".into(), album_artist: "X".into(), codec: "mp3".into(), ..Tags::default() })).collect();
-            std::sync::Arc::new(build(&files))
+            std::sync::Arc::new(build(&files, std::path::Path::new("/covers")))
         };
         let mut state = State::default();
         assert!(state.looks.is_none());
